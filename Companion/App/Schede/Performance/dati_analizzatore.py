@@ -1809,10 +1809,44 @@ def _mana_sit(match_id, seat):
     return mana_aperto.situazioni(_MANA.get(match_id), seat)
 
 
+_SET_GIOCO = []
+
+
+def set_gioco():
+    """Le espansioni del gioco (29 nov 2026, Autore: «in leak finder smart filters > when ... aggiungiamo tendina espansione»): i set principali di
+    Regole/Set_Legali.md (almeno 100 carte nel pool) gia' usciti, dal piu' nuovo: [(codice, nome, uscita)]. Un catalogo del gioco, non le partite (regola n.1)."""
+    if not _SET_GIOCO:
+        try:
+            testo = open(os.path.join(percorsi.ROOT, "Regole", "Set_Legali.md"), encoding="utf-8").read()
+        except OSError:
+            testo = ""
+        oggi = (datetime.date.today() + datetime.timedelta(days=7)).isoformat()
+        righe = re.findall(r"^\| ([^|]+?) \| ([A-Z0-9]+) \| (\d{4}-\d{2}-\d{2}) \| (\d+) \|", testo, re.M)
+        _SET_GIOCO.extend(sorted(((c, n.strip(), d) for n, c, d, k in righe if int(k) >= 100 and d <= oggi), key=lambda r: r[2], reverse=True))
+    return _SET_GIOCO
+
+
+def espansione_di(x):
+    """L'espansione di una partita: nel Limited il set dell'evento (QuickDraft_FRA_...), nel Constructed il periodo di set del giorno, cioe' l'ultimo set
+    principale uscito entro quel giorno (7 giorni di margine, come dati_app.set_del_giorno e la copia di Untapped). None se non si sa."""
+    if x.get("tipo") == "Limited":
+        return set_di(x)
+    q = x.get("quando")
+    if q is None:
+        return None
+    entro = (q.date() + datetime.timedelta(days=7)).isoformat()
+    return next((c for c, _n, d in set_gioco() if d <= entro), None)
+
+
+def nome_set(c):
+    return next((f"{n} ({c})" for c_, n, _d in set_gioco() if c_ == c), c)
+
+
 def sessioni(righe):
     """Il numero della partita nella sua sessione (1, 2, ...): righe in ordine di tempo; una sessione finisce dopo SESSIONE_ORE senza partite."""
     prima = None
     for x in sorted(righe, key=lambda x: x["quando"]):
+        x["espansione"] = espansione_di(x)
         x["n_sessione"] = 1 if prima is None or (x["quando"] - prima["quando"]).total_seconds() > SESSIONE_ORE * 3600 else prima["n_sessione"] + 1
         x["sessione"] = "1st game" if x["n_sessione"] == 1 else "2nd-3rd game" if x["n_sessione"] <= 3 else "4th game or later"
         minuti = None if prima is None else (x["quando"] - prima["quando"]).total_seconds() / 60
@@ -1858,6 +1892,13 @@ def _ambiente_righe():
     return _AMB["v"]
 
 
+# i file di Regole che il giro automatico e lo scout riscrivono da soli e che nessuna riga legge (25 nov 2026, Autore: «l'app mi sembra un po' incastrata»:
+# alle 22:25 e alle 22:28 il giro ha riscritto tassonomia.json e catalogo_esito.json, l'impronta e' cambiata e la finestra ha rifatto in sottofondo le righe
+# e il voto per fase di tutte le partite, col filo della grafica conteso per minuti)
+FUORI_AMBIENTE = frozenset(("tassonomia.json", "catalogo_esito.json", "calendario_eventi.json", "archetipi.json"))
+CEDI = None         # chi apre la pagina ci mette una funzione che lascia il passo alla finestra mentre la mano lavora (righe() la chiama a ogni partita rifatta)
+
+
 def _ambiente_calcola():
     h = _hashlib.sha1()
     radice = percorsi.ROOT
@@ -1868,12 +1909,14 @@ def _ambiente_calcola():
         except OSError:
             pass
     for cart, est in ((os.path.join(radice, "Companion"), ".py"), (os.path.join(radice, "Regole"), ".json"),
-                      (os.path.join(radice, "Dati", "untapped", "arena_cards"), ".json")):
+                      (os.path.join(radice, "Dati", "untapped", "arena_cards"), ".json"),
+                      # il modello della P e il suo codice (25 nov 2026: il valore TD nel Limited cambia le P senza toccare Companion)
+                      (os.path.join(radice, "Motore_EV"), ".py"), (os.path.join(radice, "Motore_EV"), ".npz")):
         for d_, _sub, files in os.walk(cart):
             if "__pycache__" in d_:
                 continue
             for f in files:
-                if f.endswith(est):
+                if f.endswith(est) and f not in FUORI_AMBIENTE:
                     try:
                         st_ = os.stat(os.path.join(d_, f))
                         h.update(f"{d_}/{f}:{st_.st_mtime_ns}:{st_.st_size};".encode())
@@ -1983,6 +2026,8 @@ def righe(partite=None):
                     continue
                 except Exception:       # noqa: BLE001 - una voce rotta si rifa'
                     pass
+            if CEDI is not None:
+                CEDI()
             x = riga(p, r)
             out.append(x)
             nuove[k] = _riga_dumps(x)
@@ -2077,6 +2122,7 @@ VARIABILI = [       # (chiave, nome, come si legge il valore dalla riga, test pe
     ("data", "Date", None),
     ("fascia", "Time of day", lambda x: x.get("fascia")),
     ("sessione", "Game in session", lambda x: x.get("sessione")),
+    ("espansione", "Expansion", lambda x: x.get("espansione")),
     ("mano", "Card in opening hand", None),
     ("sue", "Opponent card seen", None),
 ]
@@ -3015,6 +3061,34 @@ def filtra(righe_, filtri, tipo=None):
     return [x for x in out if passa(x, {"esito": filtri["esito"]})] if filtri.get("esito") else out
 
 
+_ATTUALI = {}
+
+
+def mazzi_attuali(righe_):
+    """I tuoi mazzi costruiti che ci sono ancora su Arena (28 nov 2026, Autore: «in choose your deck dovrebbero esserci solo i deck che mi appartengono
+    davvero, se un deck non c'e' piu' il suo storico dovrebbe essere archiviato a meno che esso non torni»): i nomi (il campo «mio») di cui almeno una
+    partita ha l'id di un mazzo che Arena ha adesso (le copie dei Dual Color Precons sul mazzo vero, dati_app.mazzo_di_arena). Per id, mai per nome: un
+    «Imported Deck (27)» nuovo non e' quello di settembre. None se l'elenco dei mazzi di Arena non c'e' (allora non si archivia niente)."""
+    try:
+        import dati_app
+        import partite_log
+        ar = dati_app.mazzi_arena_o_niente()
+    except Exception:       # noqa: BLE001 - senza l'elenco dei mazzi non si archivia niente
+        return None
+    if not ar:
+        return None
+    k_ = (id(ar), len(righe_), righe_[-1].get("partita") if righe_ else None)
+    if _ATTUALI.get("k") != k_:
+        try:
+            nomi = partite_log.partite()[1]
+        except Exception:       # noqa: BLE001
+            nomi = {}
+        f_ = dati_app.mazzo_di_arena(ar, nomi or {})
+        ids = {m["id"] for m in ar}
+        _ATTUALI.update(k=k_, v={x["mio"] for x in righe_ if x.get("mio") and f_(x.get("mazzo_id")) in ids})
+    return _ATTUALI["v"]
+
+
 def valori(righe_, k, massimo=80):
     """I valori della variabile k nelle righe, coi conti: [(valore, partite)], nell'ordine della variabile o dai piu' frequenti."""
     c = collections.Counter(v for x in righe_ for v in set(valori_di(k, x)))
@@ -3061,6 +3135,8 @@ def etichetta(k, v):
         return NOME_SIT.get(k[4:], k[4:]) if v == "Yes" else "Not: " + NOME_SIT.get(k[4:], k[4:])
     if k in ("vs", "miei_colori"):
         return nome_vs(v) if v == "C" else f"{v} · {nome_vs(v)}"
+    if k == "espansione":
+        return nome_set(v)
     return f"{v} · {NOMI_COLORI[v]}" if k == "colori" and v in NOMI_COLORI else str(v)
 
 
@@ -4052,6 +4128,12 @@ def prova():
                  ls == {"Goblin": 2, "Bolt": 1, "Lava Spike": 1}))
     casi.append(("negativa R1: al primo momento vede solo quello che c'era allora; Copy as list una per riga",
                  {n: q for n, q, _t in lista_sua(passi_, 0)} == {"Goblin": 1} and testo_lista([("Goblin", 2, False), ("Mountain", 1, True)]) == "2 Goblin\n1 Mountain"))
+    _q = datetime.datetime(2026, 11, 20, 12)
+    casi.append(("Expansion: il Limited dal set dell'evento, il Constructed dal periodo di set del giorno; negativa: il giorno prima di FRA e' HOB",
+                 espansione_di(dict(tipo="Limited", evento="QuickDraft_FRA_20261008", quando=_q)) == "FRA"
+                 and espansione_di(dict(tipo="Constructed", evento="Ladder", quando=_q)) == "TRK"
+                 and espansione_di(dict(tipo="Constructed", evento="Ladder", quando=datetime.datetime(2026, 9, 20))) == "HOB"
+                 and etichetta("espansione", "TRK") == "Star Trek (TRK)"))
     casi.append(("i log veri: righe con le variabili (se ci sono partite)", not vere or all(k in vere[0] for k in ("tipo", "partenza", "terre", "sessione", "fascia"))))
     # C12: contro 17Lands, pesato sui tuoi colori
     vecchie = dict(_STORIE)
@@ -4222,6 +4304,28 @@ def prova():
                  and spot_situa(xs_, "vita_t3", "Ahead") == []))
     casi.append(("la magia in pila conta nella mano di chi la lancia (3 -> 4, la carta coi nomi); negativa: l'abilita' dell'altro no (4 resta 4)",
                  cp_["n"] == [4, 4] and cp_["m"][0] == [1, 2, 3, 500] and fp_["n"] == [3, 4] and con_pila(dict(n=[1, 1])) == dict(n=[1, 1])))
+    # l'impronta dell'ambiente (25 nov 2026, l'app incastrata): i file che il giro riscrive da soli non la cambiano; negativa: un file di Regole che le righe
+    # possono leggere si'
+    import tempfile as _tf
+    rad_ = _tf.mkdtemp()
+    os.makedirs(os.path.join(rad_, "Regole"))
+    for n_ in ("prob_vittoria.json", "tassonomia.json", "catalogo_esito.json"):
+        with open(os.path.join(rad_, "Regole", n_), "w") as h_:
+            h_.write("{}")
+    vera_ = percorsi.ROOT
+    try:
+        percorsi.ROOT = rad_
+        a0_ = _ambiente_calcola()
+        for n_ in ("tassonomia.json", "catalogo_esito.json"):
+            with open(os.path.join(rad_, "Regole", n_), "w") as h_:
+                h_.write('{"x": 1}')
+        a1_ = _ambiente_calcola()
+        with open(os.path.join(rad_, "Regole", "prob_vittoria.json"), "w") as h_:
+            h_.write('{"x": 1}')
+        a2_ = _ambiente_calcola()
+    finally:
+        percorsi.ROOT = vera_
+    casi.append(("tassonomia e catalogo_esito riscritti non cambiano l'impronta; negativa: prob_vittoria.json riscritto si'", a0_ == a1_ != a2_))
     for n, ok in casi:
         print(("ok    " if ok else "ROSSO ") + n)
     print(f"{sum(1 for _n, ok in casi if ok)}/{len(casi)}")

@@ -916,6 +916,7 @@ def azioni(righe, nome=lambda g: None, interni=False):
                     in_pila[x] = dict(prima=set(campo_ora), fatti=set(), rels=[], ris=None)
             campo_vecchio = campo_ora
             ev, danni = [], []
+            danno_comb = False      # un danno di combattimento (type 1) in questo messaggio
             sv_ora = None
             if sorv and sid > sorv["s"]:       # il surveil risolto: le guardate che non vanno al cimitero restano sopra
                 via_ = {origine.get(x_, x_) for a in gs.get("annotations") or [] if "AnnotationType_ZoneTransfer" in (a.get("type") or [])
@@ -1014,6 +1015,7 @@ def azioni(righe, nome=lambda g: None, interni=False):
                             ev.append((chi_x, f"{verbo} {n_(x)}{dal_g}" if cat in ("PlayLand", "CastSpell", "Discard", "Sacrifice") else f"{n_(x)} {verbo}"))
                 elif "AnnotationType_DamageDealt" in tipi:
                     q = _dettaglio(a, "damage") or 0
+                    danno_comb = danno_comb or _dettaglio(a, "type") == 1
                     for x in aff:
                         bers = f"{{P{x}}}" if x in (1, 2) else n_(x)
                         src = a.get("affectorId")
@@ -1237,6 +1239,10 @@ def azioni(righe, nome=lambda g: None, interni=False):
             pila = ids_di("ZoneType_Stack")
             rel = None
             in_comb_ = att_ids and ti.get("step") in ("Step_DeclareAttack", "Step_DeclareBlock", "Step_FirstStrikeDamage", "Step_CombatDamage")
+            # nel passo del danno, un danno che non e' di combattimento (28 nov 2026, la caccia ai glitch: Cacophony Scamp sacrificata dopo il danno infligge
+            # danni pari alla sua forza con la sua abilita') non e' il combattimento: niente duello, la goccia sul bersaglio
+            if in_comb_ and danni and not danno_comb and ti.get("step") in ("Step_FirstStrikeDamage", "Step_CombatDamage"):
+                in_comb_ = False
             if in_comb_ and not pila:
                 rel = dict(k="comb", att=att_ids, blocchi=blocchi)
             elif pila:

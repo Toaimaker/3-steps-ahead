@@ -439,24 +439,26 @@ def quota_rimasta(inv, usate):
 
 
 def testo_risposta(r):
-    """La riga del replayer, in inglese."""
+    """La riga del replayer, in inglese, detta come una frase (26 nov 2026, Autore: «questi messaggi sono troppo robotici non si capisce cosa intendono
+    dire»)."""
     if not r:
         return None
+    terre = f"{r['aperte']} untapped land{'s' * (r['aperte'] != 1)}"
     if r["p"] == 0 and r["aperte"] < 2 and not r.get("esatta"):
-        return f"VS HIS RANGE · he passed with {r['aperte']} untapped land{'s' * (r['aperte'] != 1)}: nothing at instant speed to fear"
+        return f"His answers: he passed with {terre}, so there is nothing at instant speed to fear."
     chi = r.get("archetipo") or "his deck"
     if r.get("lista") and (r.get("p_lista") or 0) >= 0.5 and r.get("lista_n", 0) >= 2:
-        chi += f" (a list seen in {r['lista_n']} games, {100 * r['p_lista']:.0f}% sure)"
+        chi += f", a list seen in {r['lista_n']} games, {100 * r['p_lista']:.0f}% sure"
     cosa = ", ".join(f"{NOMI_RUOLO.get(r_, r_)} {100 * q:.0f}%" for r_, q in r["cosa"][:3] if q >= 0.01)
     es = r.get("esatta")
     if es:
         risp = ", ".join(f"{n} ×{q}" for n, q in es["nomi"][:3]) + (" …" if len(es["nomi"]) > 3 else "")
-        return (f"VS HIS RANGE · {es['archetipo']} (meta list), {r['aperte']} open: {es['A']} answer{'s' * (es['A'] != 1)} he can pay for still in his "
-                f"{es['N']} unseen cards" + (f" ({risp})" if risp else "") + f", he holds one {100 * es['tiene']:.0f}% of the time"
-                f" · your plays go through {100 * (1 - es['lancia']):.0f}%")
+        return (f"His answers: he passed with {terre}. His list ({es['archetipo']}, a meta deck) still has {es['A']} answer{'s' * (es['A'] != 1)} "
+                f"he can pay for among his {es['N']} unseen cards" + (f" ({risp})" if risp else "") + f". He holds one {100 * es['tiene']:.0f}% of the "
+                f"time, so your plays get through {100 * (1 - es['lancia']):.0f}% of the time.")
     ferma = min(r["p"], sum(q for r_, q in r["cosa"] if r_ in INTERFERISCE))
-    return (f"VS HIS RANGE · {chi}, {r['aperte']} open: it answers on your turn {100 * r['p']:.0f}% of the time"
-            + (f" ({cosa})" if cosa else "") + f" · your plays go through {100 * (1 - ferma):.0f}%")
+    return (f"His answers: he passed with {terre}. Decks like his ({chi}) answer on your turn {100 * r['p']:.0f}% of the time"
+            + (f" ({cosa})" if cosa else "") + f", so your plays get through {100 * (1 - ferma):.0f}% of the time.")
 
 
 def misura_usate(righe, log=print, seme=5):

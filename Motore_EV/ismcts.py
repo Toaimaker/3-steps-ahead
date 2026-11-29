@@ -80,7 +80,7 @@ class FogliaCarte:
             return 0.0
         zone = {"cre_u": [x for _, x in cu if x], "cre_o": [x for _, x in co if x], "non_u": nu, "non_o": no,
                 "mano": [x for x in (TC.per_nome(o.carta.nome) for o in g.mano if o.carta is not None) if x]}
-        q = VC.p_tavolo(PV.vettore(st), zone, None, giro, tocca_me)
+        q = VC.p_tavolo(PV.vettore(st), zone, "Limited", giro, tocca_me)    # le partite dell'IS-MCTS sono limited: il valore TD (valuta_carte.usa_td)
         return 0.5 if q is None else q
 
 

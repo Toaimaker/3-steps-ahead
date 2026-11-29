@@ -20,6 +20,7 @@ import threading
 import time
 
 import blocco_partita
+import concessioni as CONC
 import dati_analizzatore as DA
 import decisioni as DEC
 import numeri_partite as NP
@@ -97,7 +98,7 @@ def nome_famiglia(f):
 
 VELOCITA = (0.5, 1.0, 2.0, 3.0)      # le velocita' del replayer (19 nov 2026, Autore: «aggiungi velocita' per 3 anche»)
 TESTA_TAB = "#1a2230"     # la fascia dietro i titoli delle colonne delle tabelle (19 nov 2026, i tre livelli)
-MU_MODI = (("matchups", "Matchups"), ("gemme", "Gem events"))      # le sotto-schede di Matchups (18 nov 2026)
+MU_MODI = (("matchups", "Matchups"), ("gemme", "Gem events"), ("concede", "Concede win"))      # le sotto-schede di Matchups (18 nov 2026; Concede win dal 25 nov 2026)
 ALTO_SUB, LARGA_SUB = 30, 150       # le sotto-cartelle
 VITTORIE_CORSA = 7          # una corsa di un evento Bo1 finisce a 7 vittorie (il trofeo) o a 3 sconfitte
 SCONFITTE_CORSA = 3
@@ -402,7 +403,7 @@ VALORI_FISSI = {"mull": ("0", "1", "2+"), "partenza": ("Play", "Draw"), "esito":
 # le tendine dell'avversario (Opponent, Opp. colors) non ci sono piu' (15 nov 2026, Autore: «rivedi in smart filters i filtri per oppo perche' sono
 # ridondanti col pulsante by deck»): l'avversario si sceglie in By deck (vs colors, la variante esatta del suo mazzo); la fase resta, col suo + dei filtri in
 # piu' (chi attacca per primo, il mana aperto...), e il suo mazzo resta in Split by, Group by, Spots e Matchups
-SEZIONI_FILTRI = (("formato", "evento", "wr_rif", "deck"), ("partenza", "mull", "terre", "esito"), (), ("lunga", "rango"), ("data", "fascia", "sessione"))
+SEZIONI_FILTRI = (("formato", "evento", "wr_rif", "deck"), ("partenza", "mull", "terre", "esito"), (), ("lunga", "rango"), ("data", "espansione", "fascia"))
 
 
 def _cartella(x0, x1, top, H, sl=6, r=5):
@@ -497,6 +498,12 @@ def momenti_da_azioni(az):
     return out
 
 
+def _un(cosa):
+    """«flash creature» -> «a flash creature», «instant removal» -> «an instant removal»: le classi della sua mano dette in una frase."""
+    cosa = (cosa or "").strip()
+    return (("an " if cosa[:1].lower() in "aeiou" else "a ") + cosa) if cosa else "an answer"
+
+
 class PaginaPerformance:
     MODI = ("Limited", "Standard")
 
@@ -533,7 +540,27 @@ class PaginaPerformance:
         self.fr.bind("<<Davanti>>", lambda e: self.se_sporca(), add="+")
         self.fr.bind("<Destroy>", lambda e: setattr(self, "_chiusa", True) if e.widget is self.fr else None, add="+")      # i fili di sottofondo si fermano
         self.fr.bind("<Map>", lambda e: self.se_sporca(), add="+")
+        # la mano che lavora (25 nov 2026, Autore: «l'app mi sembra un po' incastrata, la voglio veloce e fluida»): i conti in sottofondo (le righe
+        # rifatte, decisioni ed EV, il voto per fase) sono Python sul filo suo e si contendono l'interprete col filo della finestra; mentre mouse, rotella o
+        # tastiera lavorano si fermano, e ripartono PAUSA_MANO secondi dopo l'ultimo gesto
+        self._mano = time.time()
+        for seq_ in ("<Motion>", "<ButtonPress>", "<KeyPress>", "<MouseWheel>"):
+            self.fr.bind_all(seq_, self._gesto, add="+")
+        DA.CEDI = self.cedi
         self.ricarica()
+
+    PAUSA_MANO = 1.5
+
+    def _gesto(self, _e=None):
+        self._mano = time.time()
+
+    def cedi(self):
+        """Chiamata dai fili di sottofondo fra un pezzo di lavoro e l'altro: aspetta che la mano sia ferma da PAUSA_MANO secondi (o la pagina chiusa) e lascia
+        comunque un respiro al filo della finestra. Mai Tk da qui."""
+        from pagina_base import Pagina
+        while time.time() - self._mano < self.PAUSA_MANO and not getattr(self, "_chiusa", False) and not Pagina.SUBITO:      # le prove cliccano di continuo
+            time.sleep(0.2)
+        time.sleep(0.004)
 
     # ------------------------------------------------------------ la finestra grande
     def segna(self):
@@ -623,6 +650,7 @@ class PaginaPerformance:
                     return
                 while (getattr(self, "_anim_in_corso", False) or getattr(self, "_replayer_a_vista", False)) and not getattr(self, "_chiusa", False):
                     _t.sleep(0.4)
+                self.cedi()
                 try:
                     EV_.partita(x)                  # i turni e l'EV della partita (EV VALUE, SPOT EV, i numeri in cima)
                     DEC.per_partita(x)
@@ -662,6 +690,7 @@ class PaginaPerformance:
                 try:
                     if SR.gia_fatta(x):
                         continue
+                    self.cedi()
                     SR.calcola(x)
                     fatte += 1
                 except Exception:      # noqa: BLE001 - una partita senza dati si salta
@@ -901,6 +930,27 @@ class PaginaPerformance:
         except Exception:      # noqa: BLE001
             return False
 
+    def loghi_set(self, codici):
+        """{codice: PhotoImage} col simbolo del set (icone.icona_set, alto 16), fatti una volta per pagina; i set senza simbolo restano senza."""
+        from icone import icona_set
+        cache = self.__dict__.setdefault("_loghi_set", {})
+        out = {}
+        for c_ in codici:
+            if c_ == "Any":
+                continue
+            if c_ not in cache:
+                f_ = icona_set(c_, 16)
+                cache[c_] = None
+                if f_:      # ogni simbolo al centro di un riquadro largo 24: i nomi cominciano tutti allo stesso punto
+                    from PIL import Image, ImageTk
+                    im_ = Image.open(f_).convert("RGBA")
+                    q_ = Image.new("RGBA", (max(24, im_.width), im_.height), (0, 0, 0, 0))
+                    q_.paste(im_, ((q_.width - im_.width) // 2, 0), im_)
+                    cache[c_] = ImageTk.PhotoImage(q_, master=self.fr)
+            if cache[c_] is not None:
+                out[c_] = cache[c_]
+        return out
+
     def riga_filtro(self, griglia, i, k, nome):
         """Una riga degli smart filters: il nome a sinistra e la tendina a destra."""
         tk, F = self.tk, self.F
@@ -1073,7 +1123,7 @@ class PaginaPerformance:
     # choose your deck invece vedro' solo le cartelle che parlano del mazzo»): nel Constructed, con All decks niente Matchups, Cards e Decisions (mischierebbero
     # mazzi diversi), con un mazzo niente Luck (lo shuffler e' tuo, non del mazzo); Chart, Habits, Spots, Compare e My filters seguono la scelta. Nel Limited
     # ogni draft e' un mazzo nuovo e il confronto e' gia' fra le partite dello stesso set: tutte le cartelle.
-    SOLO_MAZZO = ("report", "cards", "decisions")
+    SOLO_MAZZO = ("cards", "decisions")      # Matchups anche con All decks dal 25 nov 2026 (Autore: «Sì, anche con All decks»)
     SOLO_GIOCATORE = ("luck",)
 
     def cartelle_attive(self):
@@ -1424,6 +1474,8 @@ class PaginaPerformance:
                 giocati = [v for v, _n in DA.valori([x for x in tutte_t if fmt_ is None or DA.valori_di("formato", x) == [fmt_]
                                                      or fmt_ in DA.valori_di("formato", x)], k)]
                 vv = [(v, 0) for v in dict.fromkeys(note + giocati)]
+            elif k == "espansione":     # tutte le espansioni del gioco, dalla piu' nuova, poi quelle delle tue partite che non ci sono
+                vv = [(v, 0) for v in dict.fromkeys([c for c, _n, _d in DA.set_gioco()] + [v for v, _n in DA.valori(tutte_t, k)])]
             elif k in DA.ORDINE_VALORI:
                 vv = [(v, 0) for v in DA.ORDINE_VALORI[k]]
             else:
@@ -1434,7 +1486,10 @@ class PaginaPerformance:
                 voci.append(sc)
             # solo le voci, senza i conti (12 nov 2026, Autore: «nei menu a tendina non mettere anche i numeri solo le voci, i numeri li vogliamo come risultato
             # sui dati»): i valori restano quelli che hanno partite sotto gli altri filtri
-            t.opzioni(voci, lambda v, k=k: self.metti_filtro(k, v), etichette={"Any": "Any", **{v: (nome_evento(v, "standard" if v in EVENTI_ARENA["Standard"] else None) if k == "evento" else DA.etichetta(k, v))
+            # la tendina Expansion col simbolo originale di ogni set accanto al nome (29 nov 2026, Autore: «nuova tendina expansions monta anche i loghi
+            # delle espansioni»), come le tendine Set della Meta e della Collection
+            ic_ = self.loghi_set(voci) if k == "espansione" else None
+            t.opzioni(voci, lambda v, k=k: self.metti_filtro(k, v), icone=ic_, etichette={"Any": "Any", **{v: (nome_evento(v, "standard" if v in EVENTI_ARENA["Standard"] else None) if k == "evento" else DA.etichetta(k, v))
                                                                                        for v, _n in vv}})
             t.set(sc if sc is not None else "Any")
             self.evidenzia(k, sc is not None)
@@ -1773,7 +1828,7 @@ class PaginaPerformance:
             punti = dict(lin[0][1])
             if getattr(self, "mostra_ranghi", True):        # dove cambia la lega: la linea e il suo logo
                 tipo_l = "limited" if self.tipo == "Limited" else "constructed"
-                for i_, rango in DA.cambi_rango(r):
+                for i_, rango in DA.cambi_rango(base_g):        # sull'asse della linea principale (con vs filter: tutte le partite, non le filtrate)
                     xx = sx(i_)
                     c.create_line(xx, 16, xx, H - 44 - banda, fill="#2c3340", dash=(3, 3))
                     img = self.logo_grafico(tipo_l, rango)
@@ -1783,7 +1838,7 @@ class PaginaPerformance:
                         c.create_text(xx + 4, 18, text=rango, anchor="nw", fill=C["grigio"], font=F(7, True))
             if getattr(self, "mostra_trofei", True):        # la coppa sulla partita che chiude un draft col trofeo
                 img = self.logo_grafico(None, "coppa")
-                for i_ in DA.trofei(r):
+                for i_ in DA.trofei(base_g):
                     y_ = punti.get(i_)
                     if img is not None and y_ is not None:
                         c.create_image(sx(i_), sy(y_) - 12, image=img)
@@ -3237,21 +3292,23 @@ class PaginaPerformance:
         ln = v.get("linea")
         if ln:
             if ln["stessa"]:
-                out.append(("BEST LINE · this was it", "verde"))
+                out.append(("Best play: this was it, our search agrees.", "verde"))
             elif ln["meglio"]:
-                out.append((f"BEST LINE {ln['scarto']:+.1f} · {voti.inglese(ln['migliore'])}".replace("-", "−"), "rosso"))
+                out.append((f"Best play: {voti.inglese(ln['migliore'])} was better, by {abs(ln['scarto']):.1f} points of win chance.", "rosso"))
             else:
-                out.append((f"BEST LINE · about the same ({ln['scarto']:+.1f}) · {voti.inglese(ln['migliore'])}".replace("-", "−"), "muto"))
+                out.append((f"Best play: {voti.inglese(ln['migliore'])} was about as good (a difference of {abs(ln['scarto']):.1f} points).", "muto"))
             # perde contro (21 nov 2026): nei mondi della ricerca, la tua mossa con la sua mano che aveva un trucco, una rimozione istantanea, una
             # contromagia o una creatura flash, contro i mondi senza; solo le classi che costano almeno SOGLIA punti
             peggio = sorted(((c, q, d) for c, (q, d) in (ln.get("contro") or {}).items() if d <= -5), key=lambda z: z[2])
             if peggio:
-                testo_c = "LOSES TO · " + ", ".join(f"{c} ({100 * q:.0f}% of his hands, {d:+.0f})" for c, q, d in peggio[:3])
-                out.append((testo_c.replace("-", "−"), "arancio"))
+                testo_c = "Risky if he holds " + "; or ".join(f"{_un(c)} (he has one in {100 * q:.0f}% of his hands, it costs you {abs(d):.0f} points)"
+                                                           for c, q, d in peggio[:3]) + "."
+                out.append((testo_c, "arancio"))
         fo = v.get("forti")
         if fo:
-            dove = " · Limited players" if v.get("constructed") else ""
-            out.append((f"STRONG PLAYERS {fo['come_te']:.0f}% do this · {voti.TESTO_FORTI.get(fo['piu_comune'], '')}{dove}", "azzurro"))
+            dove = " (data from Limited games)" if v.get("constructed") else ""
+            piu_ = voti.TESTO_FORTI.get(fo['piu_comune'], '')
+            out.append((f"Strong players: {fo['come_te']:.0f}% of them play it like you{dove}" + (f"; {piu_}." if piu_ else "."), "azzurro"))
         return out
 
     def pillola_voto(self, cc, x, y, larga, testo, tono):
@@ -3283,7 +3340,7 @@ class PaginaPerformance:
             except Exception:       # noqa: BLE001 - senza il ritratto nessuna riga
                 tx_r = None
             if tx_r:
-                y = self.pillola_voto(cc, x0 + 14, y, larga - 28, tx_r, "arancio" if "go through" in tx_r else "muto") + 6
+                y = self.pillola_voto(cc, x0 + 14, y, larga - 28, tx_r, "arancio" if "get through" in tx_r else "muto") + 6
         self._box_voto = []
         for r_ in voto["righe"]:
             on = r_["i"] == b["i"]
@@ -3308,10 +3365,11 @@ class PaginaPerformance:
                     if sol and sol["media"] is not None:
                         sc_ = sol["scarto"]
                         col = C["verde"] if sc_ >= EV_.SOGLIA_RIGA else C["rosso"] if sc_ <= -EV_.SOGLIA_RIGA else C["muto"]
-                        eti += (f" · usually {sol['media']:+.1f} ({sol['n']} times, {sol['gradino']}) · vs usual {sc_:+.1f}").replace("-", "−")
+                        meglio_ = "better" if sc_ >= 0 else "worse"
+                        eti += (f" · {abs(sc_):.1f} {meglio_} than your usual here ({sol['media']:+.1f}, {sol['n']} times, {sol['gradino']})").replace("-", "−")
                     elif sol is not None:
-                        eti += (f" · few games to compare ({sol['fatte']} of {sol['totali']} read)" if sol["fatte"] < sol["totali"]
-                                else " · few games to compare")
+                        eti += (f" · too few games to compare yet ({sol['fatte']} of {sol['totali']} read)" if sol["fatte"] < sol["totali"]
+                                else " · too few games to compare yet")
                 cc.create_text(x0 + larga - 14, y + 2, text=f"{r_['ev']:+.1f}".replace("-", "−"), anchor="ne", fill=col, font=F(10, True))
             col_e = C["arancio"] if r_["tipo"] in ("suo_errore", "suo_buono") else C["muto"]
             i_e = cc.create_text(x0 + 24, yb + 1, text=eti, anchor="nw", fill=col_e, font=F(7, True), width=larga - 40)
@@ -3327,8 +3385,10 @@ class PaginaPerformance:
                     except Exception:       # noqa: BLE001 - senza l'equity la riga resta com'era
                         eq_ = None
                     if eq_:
-                        y = self.pillola_voto(cc, x0 + 22, y, larga - 44, f"EQUITY VS HIS RANGE · {eq_['equity']:.0f}% · it resolves {eq_['p_res']:.0f}% · "
-                                              f"if he answers {eq_['p_ans']:.0f}% · he answers {100 * eq_['q']:.0f}%", "azzurro") + 3
+                        tx_q = (f"Win chance: {eq_['p_res']:.0f}% if this resolves; here he had no way to answer it." if round(100 * eq_['q']) == 0 else
+                                f"Win chance: {eq_['p_res']:.0f}% if this resolves, {eq_['p_ans']:.0f}% if he answers it. "
+                                f"Decks like his answer about {100 * eq_['q']:.0f}% of the time, so {eq_['equity']:.0f}% overall.")
+                        y = self.pillola_voto(cc, x0 + 22, y, larga - 44, tx_q, "azzurro") + 3
                 # il combattimento (21 nov 2026, equity.risolvi, Constructed e Limited): come dichiarato, a regole, contro la sua risposta prima del danno
                 if r_["testo"].startswith(("You attacked with ", "You blocked ")):
                     try:
@@ -3337,8 +3397,11 @@ class PaginaPerformance:
                     except Exception:       # noqa: BLE001
                         eq_ = None
                     if eq_:
-                        y = self.pillola_voto(cc, x0 + 22, y, larga - 44, f"EQUITY VS HIS RANGE · {eq_['equity']:.0f}% · as declared {eq_['p_res']:.0f}% · "
-                                              f"if he answers before damage {eq_['p_ans']:.0f}% · he answers {100 * eq_['q']:.0f}%", "azzurro") + 3
+                        tx_q = (f"Win chance: {eq_['p_res']:.0f}% if the combat goes as declared; here he had no way to answer before damage."
+                                if round(100 * eq_['q']) == 0 else
+                                f"Win chance: {eq_['p_res']:.0f}% if the combat goes as declared, {eq_['p_ans']:.0f}% if he removes your best creature "
+                                f"before damage. Decks like his do it about {100 * eq_['q']:.0f}% of the time, so {eq_['equity']:.0f}% overall.")
+                        y = self.pillola_voto(cc, x0 + 22, y, larga - 44, tx_q, "azzurro") + 3
             # la barretta di chi e' il voto e la riga accesa sul passo aperto
             cc.create_rectangle(x0 + 12, y0 + 2, x0 + 15, y - 4, fill=col if not r_["incluso"] else "#2a3140", outline="")
             if on:
@@ -3363,9 +3426,10 @@ class PaginaPerformance:
                 sc_ = fz["scarto"]
                 poche = (fz.get("n") or 0) < EV_.MINIMO
                 col_s = C["muto"] if poche else C["verde"] if sc_ > 0 else C["rosso"]
-                cc.create_text(x0 + 14, y, text=f"usually {fz['atteso']:+.1f} ({fz.get('n') or 0} games) · vs usual", anchor="nw", fill=C["muto"], font=F(7))
+                i_u = cc.create_text(x0 + 14, y, text=f"a phase like this usually gives {fz['atteso']:+.1f} ({fz.get('n') or 0} games); this one, against that:",
+                                     anchor="nw", fill=C["muto"], font=F(7), width=larga - 84)
                 cc.create_text(x0 + larga - 14, y - 1, text=f"{sc_:+.1f}".replace("-", "−"), anchor="ne", fill=col_s, font=F(9, True))
-                y += 18
+                y = max(y + 18, (cc.bbox(i_u) or (0, 0, 0, y))[3] + 6)
         else:
             cc.create_text(x0 + 14, y, text="the vote comes at the end of the phase", anchor="nw", fill=C["muto"], font=F(7))
             y += 16
@@ -4043,6 +4107,7 @@ class PaginaPerformance:
             x0_r = 0
             cc.create_rectangle(0, 0, larga_r, Hc, fill="#11151c", outline="")
             cc.create_text(14, 16, text="WHAT HAPPENED", anchor="w", fill=C["muto"], font=F(7, True))
+        id_racc = cc.create_line(-9, -9, -8, -9, state="hidden")       # da qui il contenuto del racconto, che scorre (26 nov 2026)
         tit_ = cc.create_text(x0_r + 14, 25, text=nome + ("   ★ turning point" if b["i"] == b.get("svolta") else ""), anchor="nw",
                               fill="#ffd23f" if b["i"] == b.get("svolta") else C["titolo"], font=F(10, True), width=larga_r - 28)
         y = max(58, (cc.bbox(tit_) or (0, 0, 0, 46))[3] + 14)     # un nome lungo va a capo verso il basso, non sopra «WHAT HAPPENED» (debug del 12 nov 2026)
@@ -4089,19 +4154,22 @@ class PaginaPerformance:
                     if aperti:      # chiudi: via il testo, su quello che c'e' sotto
                         h_ = (cc.bbox(aperti[0]) or (0, 0, 0, 0))[3] - yb_ + 6
                         cc.delete(tag_w + "_testo")
-                        for it_ in cc.find_all():
+                        for it_ in cc.find_withtag("racc_c"):
                             bb_ = cc.bbox(it_)
                             if bb_ and bb_[1] >= yb_ and bb_[0] >= xc_ - 2:
                                 cc.move(it_, 0, -h_)
                         cc.itemconfigure(i_w, text="▸ Why?")
+                        self.scorri_racconto(0)
                         return
                     # solo la colonna del racconto (non staccato, la tela e' la stessa della tavola)
-                    sotto = [it_ for it_ in cc.find_all() if (cc.bbox(it_) or (0, -1, 0, 0))[1] >= yb_ and (cc.bbox(it_) or (-9, 0, 0, 0))[0] >= xc_ - 2]
-                    i_t = cc.create_text(x_, yb_, text=testo_w, anchor="nw", fill=C["testo"], font=F(8), width=larga_, tags=(tag_w + "_testo",))
+                    sotto = [it_ for it_ in cc.find_withtag("racc_c") if (cc.bbox(it_) or (0, -1, 0, 0))[1] >= yb_
+                             and (cc.bbox(it_) or (-9, 0, 0, 0))[0] >= xc_ - 2]
+                    i_t = cc.create_text(x_, yb_, text=testo_w, anchor="nw", fill=C["testo"], font=F(8), width=larga_, tags=(tag_w + "_testo", "racc_c"))
                     h_ = (cc.bbox(i_t) or (0, 0, 0, yb_))[3] - yb_ + 6
                     for it_ in sotto:
                         cc.move(it_, 0, h_)
                     cc.itemconfigure(i_w, text="▾ Why?")
+                    self.scorri_racconto(0)
                 cc.tag_bind(tag_w, "<Button-1>", _apri)
             y += 6
         # l'Opponent che lascia danni sul tavolo (18 nov 2026, Autore: «quando oppo attacca con 2 creature su 3 e io ho board vuoto, oppo ha lasciato
@@ -4197,9 +4265,6 @@ class PaginaPerformance:
         elif not righe_r:
             cc.create_text(x0_r + 14, y, text="Nothing cast or attacked.", anchor="w", fill=C["grigio"], font=F(8))
         for mio_, testo in righe_r or []:
-            if y > Hc - 24:
-                cc.create_text(x0_r + 14, y, text="…", anchor="w", fill=C["grigio"], font=F(9, True))
-                break
             if mio_ is None:        # un titoletto
                 cc.create_text(x0_r + 14, y + 6, text=testo, anchor="w", fill=C["muto"], font=F(7, True))
                 y += 20
@@ -4211,6 +4276,7 @@ class PaginaPerformance:
                                font=F(7 if sp_ else 8, forte), width=larga_r - 46)      # dall'alto: a capo non copre la riga dopo
             bb = cc.bbox(i_)
             y = (bb[3] if bb else y + 16) + 6
+        self.racconto_scorre(cc, id_racc, x0_r, larga_r, Hc, b)
         # il combattimento (14 nov 2026, Autore: «le carte prima si tappano - dichiarano bersaglio - dichiarazione difesa - poi dichiarano freccia difesa -
         # le carte compiono una alla volta il tragitto completo - poi cambio colore e morte»): nessuna avanzata alla dichiarazione (la prima versione dello
         # stesso giorno spostava attaccanti e bloccanti di qualche pixel); il tragitto completo si fa nel passo del danno (anima_board, i «colpo»)
@@ -4852,6 +4918,8 @@ class PaginaPerformance:
                     presi += 1
             if not presi:
                 break
+        g0_, g1_ = tuple(prima.get("grimori") or (None, None)), tuple(f.get("grimori") or (None, None))
+        lib_piu = [g1_[k_] - g0_[k_] if isinstance(g0_[k_], int) and isinstance(g1_[k_], int) else None for k_ in (0, 1)]
         for z in partenze:
             i = lati.index(z[0])
             ped = z[5] if len(z) > 5 else False
@@ -4900,13 +4968,23 @@ class PaginaPerformance:
                 for k_z2, piu_ in ((f"cim_{z[0]}", cim_piu[i]), (f"esi_{z[0]}", esi_piu[i])):
                     # non la magia che lascia la pila nello stesso passo (16 nov 2026: Daydream risolta finiva sulla creatura che fa uscire e rientrare)
                     n2 = next((n2 for n2, q2 in piu_.items() if q2 > 0 and n2 != z[1] and any(n2 in tx_ for _m, tx_ in eventi_passo)
-                               and not (pila_prima and stessa(pila_prima[1], n2))), None)
+                               and not (pila_prima and stessa(pila_prima[1], n2))
+                               # ne' l'altra meta' della magia che si risolve adesso (28 nov 2026: Burn Together, l'avventura di Callous Sell-Sword, va in
+                               # esilio come Callous Sell-Sword, e la Fireblade Charger sacrificata ci volava al suo posto)
+                               and not (dalla_pila and any(tx_ == f"{n2} resolved" for _m, tx_ in eventi_passo))), None)
                     if n2:
                         piu_[n2] -= 1
                         dove, muore = zc.get(k_z2), k_z2.startswith("cim")
                         break
                 if dove is None:
-                    dove = zc.get(f"lib_{z[0]}")
+                    # nel grimorio solo se il grimorio e' cresciuto o il passo lo dice (25 nov 2026, la caccia ai glitch: Stasis Snare nel passo del danno,
+                    # otto creature morte in un messaggio che Arena riassume senza le zone, volavano nel grimorio): se no si spegne al suo posto
+                    if lib_piu[i] is None or lib_piu[i] > 0 or any("librar" in tx_.lower() for _m, tx_ in eventi_passo):
+                        if lib_piu[i]:
+                            lib_piu[i] -= 1
+                        dove = zc.get(f"lib_{z[0]}")
+                    else:
+                        mosse.append((z[1], z[3], z[2], z[2], None, False, 0.5, "svanisce"))
             else:       # la pedina che lascia il campo non va da nessuna parte: diventa grigia al suo posto e si spegne (mai di colpo)
                 mosse.append((z[1], z[3], z[2], z[2], None, False, 0.5, "svanisce"))
             if dove:        # fase 0.5: chi lascia il campo va via per primo, poi le altre scivolano a chiudere il buco, poi arriva il nuovo
@@ -4957,6 +5035,20 @@ class PaginaPerformance:
                             continue
                         if da and zc.get(k_z):
                             mosse.append((n, False, da, zc[k_z], None, False, 2 if da is (pila_prima or (None,))[0] else 3))
+        # mutate (702.140, 28 nov 2026, la caccia ai glitch: Dreamtail Heron, Sea-Dasher Octopus, Lore Drakkis): la magia lascia la pila e non arriva in
+        # nessuna zona, si unisce alla creatura che aveva per bersaglio (sopra o sotto di lei): vola dalla pila su quella creatura e ci sparisce dentro
+        if dalla_pila and pila_prima and not (len(pila_prima) > 3 and pila_prima[3]) and b_p.get("passi"):
+            rel_m = next((q_[3] for q_ in reversed(b_p["passi"][:b_p.get("i", 0)]) if len(q_) > 3 and q_[3] and q_[3].get("tipo") == "spell"
+                          and stessa(q_[3].get("nome"), pila_prima[1])), None)
+            bers_m = [t_ for t_ in ((rel_m or {}).get("bers") or []) if isinstance(t_, int) and self._pos_id.get(t_)]
+            try:
+                import dati_analizzatore as DA_m
+                muta_ = "mutate" in ((DA_m._carta(pila_prima[1]) or {}).get("testo") or "").lower()
+            except Exception:       # noqa: BLE001 - senza il testo della carta non si sa
+                muta_ = False
+            if bers_m and muta_:
+                mosse.append((pila_prima[1], False, pila_prima[0], self._pos_id[bers_m[0]], None, False, 2))
+                dalla_pila = False
         # la sua carta che torna in mano da sotto la fonte che se ne va (15 nov 2026, «esilia finche'»: muore il Deep-Cavern Bat e la carta torna nella sua
         # mano): vola da sotto la fonte nella sua mano; non e' una pescata, quindi non parte un dorso dal suo grimorio
         for n_l, b_l in list(liberate):
@@ -6727,6 +6819,99 @@ class PaginaPerformance:
                 cache.pop(next(iter(cache)))
         return cache.get(nome)
 
+    TESTA_RACC = 28       # la testata WHAT HAPPENED resta ferma sopra il contenuto che scorre
+
+    def racconto_scorre(self, cc, id_da, x0, larga, H, b):
+        """Il racconto scorre (26 nov 2026, Autore: «devi mettere una barra di scroll in what happened panel o perdiamo la roba che scende»): fino a quel
+        giorno quello che non ci stava si tagliava coi puntini. Il contenuto (gli elementi della colonna nati dopo id_da) prende il tag racc_c; se e' piu'
+        alto della colonna, la testata resta ferma sopra, a destra c'e' la barra (si trascina) e la rotella sopra la colonna lo scorre. Sullo stesso passo
+        il punto a cui eri resta; su un passo nuovo si riparte dall'alto."""
+        for it_ in cc.find_all():
+            if it_ > id_da and (cc.bbox(it_) or (-99, 0, 0, 0))[0] >= x0 - 2:
+                cc.addtag_withtag("racc_c", it_)
+        chiave = (b["x"].get("partita"), b.get("modo"), b["i"])
+        vecchio = getattr(self, "_racc", None) or {}
+        off = vecchio.get("off", 0) if vecchio.get("chiave") == chiave else 0
+        self._racc = dict(cc=cc, x0=x0, larga=larga, H=H, off=0, chiave=chiave, id_da=id_da)
+        cc.bind("<MouseWheel>", self._rotella_racconto)
+        self.scorri_racconto(off)
+
+    def _rotella_racconto(self, e):
+        r = getattr(self, "_racc", None)
+        if r is None or e.widget is not r["cc"] or e.x < r["x0"]:
+            return None
+        self.scorri_racconto(-48 if e.delta > 0 else 48)
+        return "break"
+
+    def scorri_racconto(self, d):
+        """Sposta il contenuto del racconto di d pixel (positivo: in giu' nel testo) dentro i suoi limiti e rifa' la testata ferma e la barra."""
+        r = getattr(self, "_racc", None)
+        if r is None:
+            return
+        cc = r["cc"]
+        try:
+            if not cc.winfo_exists():
+                return
+        except Exception:       # noqa: BLE001
+            return
+        bb = cc.bbox("racc_c")
+        cc.delete("racc_fisso")
+        if not bb:
+            return
+        cima = self.TESTA_RACC
+        basso_vero = bb[3] + r["off"]           # dove finirebbe il contenuto senza scorrere
+        tutto = basso_vero - cima
+        vista = r["H"] - 8 - cima
+        massimo = max(0, basso_vero - (r["H"] - 8))
+        nuovo = max(0, min(massimo, r["off"] + d))
+        if nuovo != r["off"]:
+            cc.move("racc_c", 0, r["off"] - nuovo)
+            r["off"] = nuovo
+        if massimo <= 0:
+            return
+        x0, larga = r["x0"], r["larga"]
+        # la testata ferma: un coperchio sopra il contenuto, e le scritte della testata (nate prima del contenuto) sopra il coperchio
+        cc.create_rectangle(x0, 0, x0 + larga, cima, fill="#11151c", outline="", tags=("racc_fisso",))
+        # la barra: il binario sottile e la maniglia lunga quanto la parte che si vede
+        xb = x0 + larga - 7
+        alto = r["H"] - 6 - cima
+        cc.create_rectangle(xb, cima + 2, xb + 4, cima + 2 + alto, fill="#1b2330", outline="", tags=("racc_fisso", "racc_barra"))
+        h_m = max(28, alto * vista / max(1, tutto))
+        y_m = cima + 2 + (alto - h_m) * (nuovo / massimo)
+        cc.create_rectangle(xb, y_m, xb + 4, y_m + h_m, fill=C["accento"], outline="", tags=("racc_fisso", "racc_barra", "racc_maniglia"))
+        cc.tag_raise("racc_fisso")
+        for it_ in cc.find_overlapping(x0, 0, x0 + larga, cima - 1):        # le scritte della testata (nate prima del contenuto) sopra il coperchio
+            if it_ < r["id_da"] and (cc.bbox(it_) or (-99, 0, 0, 0))[0] >= x0 - 2 and (cc.bbox(it_) or (0, 0, 0, 99))[3] <= cima + 2:
+                cc.tag_raise(it_)
+        cc.tag_bind("racc_barra", "<ButtonPress-1>", self._presa_barra_racc)
+        cc.tag_bind("racc_barra", "<B1-Motion>", self._trascina_barra_racc)
+        cc.tag_bind("racc_barra", "<Enter>", lambda _e: cc.configure(cursor="sb_v_double_arrow"))
+        cc.tag_bind("racc_barra", "<Leave>", lambda _e: cc.configure(cursor=""))
+        r.update(alto=alto, h_m=h_m, massimo=massimo, cima=cima)
+
+    def _presa_barra_racc(self, e):
+        r = getattr(self, "_racc", None)
+        if r is None or not r.get("massimo"):
+            return "break"
+        y_m = r["cima"] + 2 + (r["alto"] - r["h_m"]) * (r["off"] / r["massimo"])
+        if not (y_m <= e.y <= y_m + r["h_m"]):          # un clic sul binario porta la maniglia li'
+            self._trascina_barra_racc(e, centro=True)
+        r["presa"] = (e.y, r["off"])
+        return "break"
+
+    def _trascina_barra_racc(self, e, centro=False):
+        r = getattr(self, "_racc", None)
+        if r is None or not r.get("massimo"):
+            return "break"
+        corsa = max(1, r["alto"] - r["h_m"])
+        if centro or not r.get("presa"):
+            voluto = (e.y - r["cima"] - 2 - r["h_m"] / 2) / corsa * r["massimo"]
+        else:
+            y0, off0 = r["presa"]
+            voluto = off0 + (e.y - y0) / corsa * r["massimo"]
+        self.scorri_racconto(voluto - r["off"])
+        return "break"
+
     def tela_racconto(self):
         """La tela del racconto staccato, o None se sta nella colonna a destra della tavola."""
         f = getattr(self, "fin_racconto", None)
@@ -7207,6 +7392,160 @@ class PaginaPerformance:
                       fill=C["muto"], font=F(7), width=W - 28)
         c.configure(scrollregion=(0, 0, W, y + 40))
 
+    def disegna_concessioni(self, c, r, W, y):
+        """Concede win (25 nov 2026, Autore: «raccogliamo i matchup in cui uno specifico deck di oppo ha perso per concessione / servono almeno 5 game per
+        deck per entrare in questa classifica / la impaginiamo come la sotto cartella match ups ma vogliamo dati riguardo il concede, in quanti turni, dopo
+        quali azioni da parte nostra ecc, vogliamo capire le cause»): in testa i numeri delle rese nella selezione, poi perche' (le cause, concessioni.py,
+        grado C) e le tue ultime giocate, poi i mazzi avversari con almeno 5 partite che ti hanno concesso (il clic lo mette fra i filtri, come in Matchups),
+        e col mazzo scelto le sue rese una per una (il clic: il replay sulla resa)."""
+        F = self.F
+        f_ = self.filtri
+        cc = [z for z in (CONC.leggi(x) for x in r) if z]
+        vinte = sum(1 for x in r if x["vinta"])
+        s = CONC.riepilogo(cc, len(r), vinte)
+        if not cc:
+            c.create_text(14, y + 14, text="No concessions to you in these games (or their logs are missing).", anchor="w", fill=C["grigio"], font=F(9))
+            c.configure(scrollregion=(0, 0, W, y + 40))
+            return
+        dopo = s["dopo"].most_common(1)[0]
+        causa = s["cause"].most_common(1)[0]
+        tessere = [("CONCESSIONS", str(s["n"]), f"{s['quota_vinte']}% of your wins · {s['quota']}% of the games", C["verde"]),
+                   ("BY THEIR TURN", f"T{s['giro']}", "on average", C["titolo"]),
+                   ("ON YOUR TURN", f"{s['mio_turno']}%", f"{100 - s['mio_turno']}% in their own turn", C["titolo"]),
+                   ("MOST OFTEN", dopo[0].capitalize(), f"{round(100 * dopo[1] / s['n'])}% of the concessions", C["titolo"]),
+                   ("MAIN CAUSE", CONC.nome_causa(causa[0]), f"{round(100 * causa[1] / s['n'])}% of the concessions", C["arancio"]),
+                   ("WIN CHANCE", f"{s['p']}%" if s["p"] is not None else "-", "yours when they conceded", C["verde"] if s["p"] and s["p"] >= 50 else C["testo"]),
+                   ("LIFE", f"{s['vite'][0]} · {s['vite'][1]}", "you · them, on average", C["titolo"])]
+        tw = (W - 28) / len(tessere)
+        for i, (t_, v_, sotto, col) in enumerate(tessere):
+            x0 = 14 + i * tw
+            c.create_rectangle(x0, y, x0 + tw - 8, y + 66, fill="#161b25", outline="#252b36")
+            c.create_rectangle(x0 + 4, y + 6, x0 + 6, y + 18, fill=C["accento"], outline="")
+            c.create_text(x0 + 10, y + 12, text=t_, anchor="w", fill=C["titolo"], font=F(8, True))
+            c.create_text(x0 + 10, y + 36, text=v_, anchor="w", fill=col, font=F(15 if len(v_) < 12 else 10, True), width=tw - 20)
+            c.create_text(x0 + 10, y + 56, text=sotto, anchor="w", fill=C["muto"], font=F(7), width=tw - 20)
+        y += 80
+        if s["n"] < 5:
+            c.create_text(14, y, text="under 5 concessions: a hint, not a fact", anchor="w", fill=C["arancio"], font=F(7, True))
+            y += 16
+        # perche' (le cause) e le tue ultime giocate, affiancate
+        meta = (W - 40) / 2
+        y0 = y
+        c.create_rectangle(14, y + 3, 16, y + 17, fill=C["accento"], outline="")
+        c.create_text(22, y + 10, text="WHY THEY CONCEDED · main cause, read from the board and your last plays (a clue, not their mind)", anchor="w",
+                      fill=C["titolo"], font=F(9, True), width=meta - 10)
+        y += 26
+        nmax = max(s["cause"].values())
+        for k, n in s["cause"].most_common():
+            c.create_text(22, y + 8, text=CONC.nome_causa(k), anchor="w", fill=C["titolo"], font=F(8, True))
+            c.create_rectangle(200, y + 3, 200 + 160, y + 13, fill="#252b36", outline="")
+            c.create_rectangle(200, y + 3, 200 + 160 * n / nmax, y + 13, fill=C["accento"], outline="")
+            c.create_text(368, y + 8, text=f"{n} · {round(100 * n / s['n'])}%", anchor="w", fill=C["testo"], font=F(8, True))
+            c.create_text(440, y + 8, text=CONC.SPIEGA_CAUSA.get(k, "none of the clues above") + (f" · present in {s['tutte'][k]}" if s["tutte"].get(k, 0) > n else ""),
+                          anchor="w", fill=C["muto"], font=F(7), width=max(meta - 430, 120))
+            y += 22
+        y1 = y
+        y = y0
+        x2 = 14 + meta + 12
+        c.create_rectangle(x2, y + 3, x2 + 2, y + 17, fill=C["accento"], outline="")
+        c.create_text(x2 + 8, y + 10, text="YOUR LAST PLAYS BEFORE THE CONCESSION · your spells in your last two turns", anchor="w", fill=C["titolo"], font=F(9, True),
+                      width=meta - 10)
+        y += 26
+        mm = s["magie"].most_common(10)
+        mx = max((n for _m, n in mm), default=1)
+        for nome, n in mm:
+            c.create_text(x2 + 8, y + 8, text=nome[:34], anchor="w", fill=C["titolo"], font=F(8, True))
+            c.create_rectangle(x2 + 250, y + 3, x2 + 250 + 120, y + 13, fill="#252b36", outline="")
+            c.create_rectangle(x2 + 250, y + 3, x2 + 250 + 120 * n / mx, y + 13, fill=C["verde"], outline="")
+            c.create_text(x2 + 378, y + 8, text=f"in {n} · {round(100 * n / s['n'])}%", anchor="w", fill=C["testo"], font=F(8, True))
+            y += 22
+        if not mm:
+            c.create_text(x2 + 8, y + 8, text="no spells of yours in your last turns", anchor="w", fill=C["muto"], font=F(8))
+            y += 22
+        y = max(y, y1) + 14
+        # i mazzi avversari che ti hanno concesso (almeno 5 partite contro di loro)
+        c.create_rectangle(14, y + 3, 16, y + 17, fill=C["accento"], outline="")
+        c.create_text(22, y + 10, text=f"DECKS THAT CONCEDED TO YOU · {CONC.MINIMO}+ games against them", anchor="w", fill=C["titolo"], font=F(9, True))
+        c.create_text(W - 14, y + 10, text="click a deck: its concessions below (again: all)", anchor="e", fill=C["muto"], font=F(7))
+        y += 26
+        base = DA.filtra(self.righe or [], {k2: v2 for k2, v2 in f_.items() if k2 != "suo"}, self.tipo) if f_.get("suo") else r
+        mazzi = CONC.per_mazzo(base)
+        col_ = (("col", "COLORS", 80), ("nome", "OPPONENT'S DECK", 230), ("conc", "CONCEDED", 190), ("vinte", "OF YOUR WINS", 100), ("giro", "THEIR TURN", 90),
+                ("mio", "ON YOUR TURN", 100), ("causa", "MAIN CAUSE", 190), ("magia", "YOUR MOST FREQUENT LAST PLAY", 260))
+        x = 14
+        c.create_rectangle(8, y - 3, W - 8, y + 19, fill=TESTA_TAB, outline="")
+        c.create_line(8, y + 19, W - 8, y + 19, fill=C["accento"], width=2)
+        for _k, tc, wc in col_:
+            c.create_text(x, y + 8, text=tc, anchor="w", fill=C["titolo"], font=F(8, True))
+            x += wc
+        y += 26
+        if not mazzi:
+            c.create_text(14, y + 8, text=f"No opponent's deck with {CONC.MINIMO}+ games against it conceded to you here.", anchor="w", fill=C["grigio"], font=F(9))
+            y += 24
+        for i, z in enumerate(mazzi):
+            scelto_ = f_.get("suo") == z["nome"]
+            if i % 2 == 0 or scelto_:
+                c.create_rectangle(8, y - 2, W - 8, y + 22, fill="#1f3446" if scelto_ else "#161b25", outline=C["azzurro"] if scelto_ else "")
+            x = 14
+            for k_, _tc, wc in col_:
+                if k_ == "col":
+                    for j, ch in enumerate(z["colori"]):
+                        img = self.lista().simbolo(ch, 14)
+                        if img is not None:
+                            c.create_image(x + 7 + j * 16, y + 10, image=img)
+                    if not z["colori"]:
+                        c.create_text(x, y + 10, text="?", anchor="w", fill=C["muto"], font=F(8, True))
+                elif k_ == "conc":
+                    c.create_rectangle(x, y + 5, x + 100, y + 15, fill="#252b36", outline="")
+                    c.create_rectangle(x, y + 5, x + z["quota"], y + 15, fill=C["verde"], outline="")
+                    c.create_text(x + 108, y + 10, text=f"{z['n']}/{z['partite']} · {z['quota']}%", anchor="w", fill=C["testo"], font=F(8, True))
+                else:
+                    v_ = {"nome": z["nome"][:34], "vinte": f"{z['quota_vinte']}%" if z["quota_vinte"] is not None else "-", "giro": f"T{z['giro']}",
+                          "mio": f"{z['mio_turno']}%", "causa": CONC.nome_causa(z["cause"].most_common(1)[0][0]),
+                          "magia": (lambda m: f"{m[0][0][:30]} · {m[0][1]}" if m else "-")(z["magie"].most_common(1))}[k_]
+                    c.create_text(x, y + 10, text=v_, anchor="w", fill=C["titolo"] if k_ == "nome" else C["testo"], font=F(8, k_ == "nome"))
+                x += wc
+            c._bd_box.append((8, y - 2, W - 8, y + 22, ("riga", "suo", z["nome"])))
+            y += 24
+        # col mazzo scelto: le sue rese, una per riga
+        if f_.get("suo"):
+            y += 14
+            c.create_rectangle(14, y + 3, 16, y + 17, fill=C["accento"], outline="")
+            c.create_text(22, y + 10, text=f"{f_['suo'].upper()} · EVERY CONCESSION · click one: the replay on the concession", anchor="w", fill=C["titolo"],
+                          font=F(9, True))
+            y += 26
+            col2 = (("DATE", 14), ("THEIR TURN", 120), ("WHEN", 210), ("CAUSES", 450), ("YOUR LAST PLAYS", 760), ("LIFE", 1040), ("POWER", 1110),
+                    ("WIN CHANCE", 1180))
+            c.create_rectangle(8, y - 3, W - 8, y + 19, fill=TESTA_TAB, outline="")
+            c.create_line(8, y + 19, W - 8, y + 19, fill=C["accento"], width=2)
+            for tc, xc in col2:
+                if xc < W - 40:
+                    c.create_text(xc, y + 8, text=tc, anchor="w", fill=C["titolo"], font=F(8, True))
+            y += 26
+            for i, z in enumerate(sorted(cc, key=lambda z: z["x"]["quando"], reverse=True)):
+                if i % 2 == 0:
+                    c.create_rectangle(8, y - 2, W - 8, y + 34, fill="#161b25", outline="")
+                quando = ("Their turn · after their draw" if z["quando"] == "Their turn" else
+                          "Your turn · " + (f"after {z['dopo_magia']}" if z["dopo_magia"] else z["dopo"]))
+                valori = ((f"{z['x']['quando']:%d %b %H:%M}", 14, C["testo"]), (f"T{z['suo_giro']}", 120, C["titolo"]), (quando, 210, C["testo"]),
+                          (", ".join(CONC.nome_causa(k) for k in z["cause"]) or CONC.ALTRO[1], 450, C["arancio"]),
+                          (", ".join(dict.fromkeys(z["magie"])) or "-", 760, C["testo"]),
+                          (f"{z['vite'][0]} · {z['vite'][1]}", 1040, C["testo"]), (f"{z['forza'][0]} · {z['forza'][1]}", 1110, C["testo"]),
+                          (f"{z['p']}%" if z["p"] is not None else "-", 1180, C["verde"] if z["p"] and z["p"] >= 50 else C["testo"]))
+                larghe = [v[1] for v in valori] + [W - 8]
+                for j, (t_, xc, col) in enumerate(valori):
+                    if xc < W - 40:
+                        c.create_text(xc, y + 16, text=t_, anchor="w", fill=col, font=F(8, j == 3), width=larghe[j + 1] - xc - 10)
+                c._bd_box.append((8, y - 2, W - 8, y + 34, ("concessione", z["x"])))
+                y += 38
+            if not cc:
+                c.create_text(22, y + 8, text="this deck never conceded to you here", anchor="w", fill=C["muto"], font=F(8))
+                y += 22
+        c.create_text(14, y + 12, text=("The causes are clues read from your Arena logs (grade C): the board when they conceded, your spells in your last two turns, "
+                                        "what they removed. Life and power: you · them. Win chance: the model's, from the board when they conceded."), anchor="nw",
+                      fill=C["muto"], font=F(7), width=W - 28)
+        c.configure(scrollregion=(0, 0, W, y + 50))
+
     def disegna_report(self):
         """Breakdown (18 nov 2026, il terzo giro, Autore: «questa pagina si completa dalla selezione del deck in smart filters e parte gia' dai dati del deck
         selezionato altrimenti da tutti i deck / il confronto va verso all a meno che in smart filters deck non abbiamo stabilito un colore avversario / e poi
@@ -7229,8 +7568,8 @@ class PaginaPerformance:
             formati.setdefault(x.get("evento"), x.get("formato"))
         r = self.bd_partite()
         W = max(c.winfo_width(), 800)
-        if not self.filtri.get("mio"):      # senza un mazzo: solo il messaggio al centro (anche dopo Reset)
-            return self.disegna_vuoto_mazzo(c, W)
+        # (fino al 25 nov 2026 senza un mazzo c'era solo il messaggio «Choose a deck»; Autore, quel giorno: «Sì, anche con All decks»: senza un mazzo
+        # Matchups, Gem events e Concede win leggono tutti i tuoi mazzi; disegna_vuoto_mazzo resta per chi lo chiama)
 
         def numeri(xs):
             n = len(xs)
@@ -7251,6 +7590,8 @@ class PaginaPerformance:
         c.create_text(14, 16, text=dom, anchor="w", fill=C["titolo"], font=F(12, True), width=W - 28)
         if self.mu_modo == "gemme":
             return self.disegna_gemme(c, r, W, 36)
+        if self.mu_modo == "concede":
+            return self.disegna_concessioni(c, r, W, 36)
         k_ = numeri(r)
         tessere = [("GAMES", f"{k_['n']}", "", C["titolo"]),
                    ("WON · LOST", f"{k_['v']}-{k_['p']}", "", C["titolo"]),
@@ -7372,6 +7713,8 @@ class PaginaPerformance:
             self.apri_board(cosa[1])
         elif cosa[0] == "scegli":       # Matchups vuoto: apre Choose your deck
             self.apri_deck()
+        elif cosa[0] == "concessione":      # Concede win: il replay sulla resa
+            self.apri_board(cosa[1], dove="fine")
         elif cosa[0] == "evento_gemme":     # Gem events: l'evento si apre o si chiude
             self.gem_aperti ^= {cosa[1]}
             self.disegna_report()
@@ -8294,6 +8637,12 @@ class PaginaPerformance:
             mazzi.sort(key=lambda v: (conti_m[v]["wr"] is None, -(conti_m[v]["wr"] or 0), -conti_m[v]["n"]))
         else:
             mazzi.sort(key=lambda v: -conti_m[v]["n"])
+        # i mazzi che non ci sono piu' su Arena stanno in fondo, in ARCHIVED, chiusa (28 nov 2026): lo storico resta, e un mazzo che torna su Arena torna su
+        att_ = DA.mazzi_attuali(self.righe) if self.tipo == "Constructed" else None
+        archivio = [v for v in mazzi if att_ is not None and v not in att_]
+        mazzi = [v for v in mazzi if v not in archivio]
+        if mio in archivio:
+            self.deck_archivio = True
         t_ = getattr(self, "t_ord_deck", None)
         y = 2
         if t_ is not None and t_.fr.winfo_exists():
@@ -8316,6 +8665,27 @@ class PaginaPerformance:
             c.create_text(262, y + 30, text=f"{k_['n']} games", anchor="e", fill=C["accento"] if on else C["grigio"], font=F(7))
             self._box_deck.append((0, y, 270, y + 42, "mio", v))
             y += 46
+            if v == ([None] + mazzi)[-1]:       # dopo l'ultimo mazzo che hai
+                if archivio:        # la testata dell'archivio, che si apre e si chiude; sotto i mazzi archiviati
+                    aperto = getattr(self, "deck_archivio", False)
+                    y += 8
+                    c.create_line(0, y, 270, y, fill="#252b36")
+                    c.create_text(10, y + 14, text=("▾ " if aperto else "▸ ") + f"ARCHIVED · {len(archivio)}", anchor="w", fill=C["titolo"], font=F(8, True))
+                    c.create_text(262, y + 14, text="no longer on Arena", anchor="e", fill=C["muto"], font=F(7))
+                    self._box_deck.append((0, y, 270, y + 28, "archivio", None))
+                    y += 32
+                    if aperto:
+                        for v_a in archivio:
+                            k_ = conti_m[v_a]
+                            on = mio == v_a
+                            c.create_rectangle(0, y, 270, y + 34, fill="#0e2238" if on else "#12161e", outline=C["accento"] if on else "#20252e")
+                            c.create_text(10, y + 17, text=corto(v_a.strip(), 26), anchor="w", fill=C["titolo"] if on else C["grigio"], font=F(8, True))
+                            wr = k_["wr"]
+                            c.create_text(262, y + 11, text=pc(wr), anchor="e", fill=C["muto"] if wr is None else (C["verde"] if wr >= 50 else C["rosso"]),
+                                          font=F(8, True))
+                            c.create_text(262, y + 25, text=f"{k_['n']} games", anchor="e", fill=C["grigio"], font=F(7))
+                            self._box_deck.append((0, y, 270, y + 34, "mio", v_a))
+                            y += 38
         fine_sx = y
         # a destra: contro chi
         X = 296
@@ -8464,6 +8834,10 @@ class PaginaPerformance:
             if not (x0 <= e.x <= x1 and y0 <= y <= y1):
                 continue
             vs = self.filtri.get("vs")
+            if cosa == "archivio":
+                self.deck_archivio = not getattr(self, "deck_archivio", False)
+                self.disegna_finestra_deck()
+                return
             if cosa == "mio":
                 self.filtri["mio"] = v
             elif cosa == "modo":

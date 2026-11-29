@@ -41,6 +41,11 @@ import numpy as np  # noqa: E402
 STILE = ROOT / "Dati" / "17lands" / "stile"
 DATI = STILE / "ev_carte_dati.npz"
 MODELLO = QUI / "modello_carte.npz"
+# Il valore a differenze temporali (lambda 0,95, Motore_EV/valore_td.py), montato SOLO nel Limited (25 nov 2026, Autore: «ok» alla regola
+# «dove ci sono i gemelli decidono loro»): sui gemelli di ECL e TLA pesa le scelte giuste (pendenza 0,98-1,00 contro 0,90-0,92), sul risultato e'
+# pari; nel Constructed (niente gemelli) sui log di Autore prevede peggio (+0,0060 di log-loss, sei su sei) e resta MODELLO.
+# EV_TD=0 nell'ambiente lo spegne. Note/Gerarchie_Valore.md, «Passo 2».
+MODELLO_TD = QUI / "modello_td_0.95.npz"
 MISURE = QUI / "modello_carte.misure.json"
 NOTA = ROOT / "Note" / "Motore_EV_Carte.md"
 ZONE = ["cre_u", "cre_o", "non_u", "non_o", "mano"]
@@ -350,30 +355,94 @@ def misura_set_nuovo(s="ECL", log=print):
 
 
 # ======================================================================== dal vivo: una foto dei log
-_NET = {}
+_NET = {}            # la rete in uso (MODELLO) e la ricalibrazione del Constructed («cal»)
+_NET_TD = {}         # la rete del valore TD (MODELLO_TD), solo per il Limited
 
 
-def rete():
-    if "n" not in _NET:
-        _NET["n"] = Rete.apri(MODELLO) if MODELLO.exists() else None
-        if _NET["n"] is not None:
+CALIB_TD = QUI / "calibrazione_td_limited.json"
+
+
+def livello_td():
+    """La costante sul logit che porta il valore TD al livello del modello in uso nel Limited (25 nov 2026): grezzo, sulle 59 partite limited di
+    Autore, era 2 punti piu' ottimista e prevedeva peggio (+0,015 di log-loss, 90%: +0,004..+0,027); allo stesso livello e' pari (+0,004,
+    10-90%: -0,003..+0,012, meta' partite fuori). Cosi' la WIN CHANCE del Limited resta al livello di prima e le differenze fra i tavoli (le scelte)
+    vengono dal TD. 0 senza il file. Si rifa' con --tara-td."""
+    if "c" not in _NET_TD:
+        try:
+            _NET_TD["c"] = float(json.loads(CALIB_TD.read_text(encoding="utf8"))["c"])
+        except (OSError, ValueError, KeyError):
+            _NET_TD["c"] = 0.0
+    return _NET_TD["c"]
+
+
+def tara_td(log=print):
+    """La costante di livello_td sulle partite limited dei log: la media di logit(P in uso) - logit(P del TD) a fine di ogni turno. Scrive CALIB_TD."""
+    sys.path.insert(0, str(ROOT / "Companion"))
+    import percorsi  # noqa: F401
+    import dati_analizzatore as DA
+    vecchio = os.environ.get("EV_TD")
+    d, n, parts = 0.0, 0, set()
+    lg = lambda p: math.log(min(max(p, 1e-4), 1 - 1e-4) / (1 - min(max(p, 1e-4), 1 - 1e-4)))       # noqa: E731
+    try:
+        for y in DA.righe():
+            if y.get("tipo") != "Limited" or not y.get("partita"):
+                continue
+            seat = y.get("seat")
+            for t, att, f in (DA._MANA.get(y["partita"]) or {}).get("foto") or []:
+                if not isinstance(f, dict):
+                    continue
+                ps = []
+                for td in ("0", "1"):
+                    os.environ["EV_TD"] = td
+                    _NET_TD["c"] = 0.0
+                    ps.append(DA.p_foto(f, seat, att != seat, (t + 2) // 2, y.get("inizia"), y.get("mulligan"), "Limited"))
+                if None in ps or 1.0 in ps or 99.0 in ps:
+                    continue
+                d += lg(ps[0] / 100) - lg(ps[1] / 100); n += 1; parts.add(y["partita"])
+    finally:
+        _NET_TD.pop("c", None)
+        if vecchio is None:
+            os.environ.pop("EV_TD", None)
+        else:
+            os.environ["EV_TD"] = vecchio
+    if not n:
+        log("tara_td: nessuna foto limited, niente scritto")
+        return None
+    c = d / n
+    CALIB_TD.write_text(json.dumps(dict(c=round(c, 5), foto=n, partite=len(parts), creato=time.strftime("%Y-%m-%d %H:%M"),
+                                        perche="logit(P in uso) - logit(P del TD), media sulle partite limited dei log"), indent=1), encoding="utf8")
+    log(f"tara_td: c = {c:+.4f} su {n} foto di {len(parts)} partite limited, scritto {CALIB_TD.name}")
+    return c
+
+
+def usa_td(tipo):
+    """True se la P di questo tipo di partita viene dal valore TD: solo il Limited, se il file c'e' e EV_TD non e' 0."""
+    return tipo == "Limited" and os.environ.get("EV_TD", "1") != "0" and MODELLO_TD.exists()
+
+
+def rete(td=False):
+    C, path = (_NET_TD, MODELLO_TD) if td else (_NET, MODELLO)
+    if "n" not in C:
+        C["n"] = Rete.apri(path) if path.exists() else None
+        if C["n"] is not None:
             import testi_carte as TC
-            _NET["phi"] = TC.matrice(_NET["n"].grp.tolist())
-            _NET["E"] = _NET["n"].posizioni(_NET["phi"])
-            _NET["nuove"] = {}
-    return _NET["n"]
+            C["phi"] = TC.matrice(C["n"].grp.tolist())
+            C["E"] = C["n"].posizioni(C["phi"])
+            C["nuove"] = {}
+    return C["n"]
 
 
-def posizione(g):
+def posizione(g, td=False):
     """La posizione di una carta: dal vocabolario se vista in taratura, se no dal solo testo."""
-    net = rete()
+    C = _NET_TD if td else _NET
+    net = rete(td)
     i = net.indice.get(int(g))
     if i is not None:
-        return _NET["E"][i]
-    e = _NET["nuove"].get(g)
+        return C["E"][i]
+    e = C["nuove"].get(g)
     if e is None:
         import testi_carte as TC
-        e = _NET["nuove"][g] = np.asarray(TC.matrice([int(g)]) @ net.A)[0]
+        e = C["nuove"][g] = np.asarray(TC.matrice([int(g)]) @ net.A)[0]
     return e
 
 
@@ -430,23 +499,23 @@ def _logit_rete(r, xv, zone):
     return float(h @ r.w2 + r.b2)
 
 
-def logit_tavolo(xv, zone, quale=None):
+def logit_tavolo(xv, zone, quale=None, td=False):
     """xv: il vettore di prob_vittoria.vettore (36 numeri); zone: {zona: [grpId, ...]} (con lib_u e vis_o quando si sanno). -> logit, o None.
     quale: None = l'insieme che si puo' usare (le cinque reti «zone» se ci sono lib_u e vis_o, se no le cinque «base», se no la rete di prima);
     «zone», «base», «singola» per le misure."""
-    if quale in (None, "zone", "base"):
+    if quale in (None, "zone", "base") and not td:
         tipo = quale or ("zone" if "lib_u" in zone else "base")
         reti = insieme(tipo)
         if reti:
             return float(np.mean([_logit_rete(r, xv, zone) for r in reti]))
         if quale in ("zone", "base"):
             return None
-    net = rete()
+    net = rete(td)
     if net is None:
         return None
     x = np.array([xv[i] for i in net.cols], np.float32)
     Xs = (x - net.mu) / net.sd
-    S = [sum((posizione(g) for g in zone.get(z) or []), np.zeros(K, np.float32)) for z in ZONE]
+    S = [sum((posizione(g, td) for g in zone.get(z) or []), np.zeros(K, np.float32)) for z in ZONE]
     inp = np.concatenate([Xs] + S).astype(np.float32)
     h = np.maximum(inp @ net.W1 + net.b1, 0)
     return float(h @ net.w2 + net.b2)
@@ -492,9 +561,12 @@ def calibra(rr=None, log=print):
 
 def p_tavolo(xv, zone, tipo=None, giro=1, tocca_me=True):
     """La P (0-1) del modello nuovo, ricalibrata sul Constructed se tipo == 'Constructed'. None senza il modello."""
-    fn = logit_tavolo(xv, zone)
+    td = usa_td(tipo)
+    fn = logit_tavolo(xv, zone, td=td)
     if fn is None:
         return None
+    if td:
+        fn += livello_td()
     if tipo == "Constructed":
         if "cal" not in _NET:
             try:
@@ -765,7 +837,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dati", action="store_true"); ap.add_argument("--tara", action="store_true"); ap.add_argument("--misura", action="store_true")
     ap.add_argument("--prova", action="store_true"); ap.add_argument("--senza"); ap.add_argument("--set-nuovo"); ap.add_argument("--epoche", type=int, default=8)
+    ap.add_argument("--tara-td", action="store_true")
     a = ap.parse_args()
+    if a.tara_td:
+        tara_td()
     if a.dati:
         prepara()
     if a.tara:

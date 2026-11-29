@@ -1,6 +1,6 @@
 {
- "version": "0.1.133",
- "date": "2026-11-25",
- "notes": "Replayer: arrows for combat tricks, the REMOVED mark only on the spell that really removes the permanent, and the opponent's known hand cards shown face up",
+ "version": "0.1.134",
+ "date": "2026-11-29",
+ "notes": "Leak Finder: Matchups with Concede win and All decks, the Expansion filter with set symbols; replayer: WHAT HAPPENED scrolls and speaks in plain words; the launch news window; smoother app",
  "download": "https://github.com/Toaimaker/3-steps-ahead/releases/latest/download/3-Steps-Ahead-Setup.exe"
 }

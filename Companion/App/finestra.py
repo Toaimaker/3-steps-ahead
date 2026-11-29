@@ -711,9 +711,19 @@ class Finestra(ChatFinestra, DrafterEvento, DrafterMazzi, DeckSheet, DrafterPart
                 import pagina_settings as PS
                 if not PS.benvenuto_fatto():
                     import benvenuto
-                    self.root.after(600, lambda: benvenuto.apri(tk, self.root, self.F, su_fatto=lambda: self.pagine["settings"].se_sporca()))
+                    self.root.after(600, lambda: benvenuto.apri(tk, self.root, self.F, su_fatto=lambda: (self.pagine["settings"].se_sporca(), self.novita())))
+                else:
+                    self.root.after(1500, self.novita)
             except Exception as e:      # noqa: BLE001 - il benvenuto non ferma l'app
                 print("benvenuto:", e)
+
+    def novita(self):
+        """La finestra delle novita' al lancio (Schede/Help/novita.py): una vetrina con la novita' di turno, letta dal sito; una volta per novita'."""
+        try:
+            import novita
+            novita.avvia(tk, self.root, self.F)
+        except Exception as e:      # noqa: BLE001 - la vetrina non ferma l'app
+            print("novita:", e)
 
     def fine_avvio(self, attesa=None):
         """La finestra e' a schermo: le pagine tornano a disegnarsi, e la scheda davanti si disegna adesso. Se e' la Meta, i suoi dati (collezione, quaderni delle
